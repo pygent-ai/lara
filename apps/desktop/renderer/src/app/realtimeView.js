@@ -199,11 +199,11 @@ export function exchangeHistoryRows(message, rowId) {
       reply: { text: /^\((?:decided not to speak|no verbal reply)\)$/.test(historicalReply || "") ? "" : historicalReply },
     }];
     return entries.flatMap((entry) => {
-      const speech = speechFromDelivery(entry.reply, message.created_at);
+      const speech = speechFromDelivery(entry.reply, entry.reply_at ?? message.created_at);
       return [
         {
           id: `interrupt-${entry.input_id}`, role: "user", content: entry.text,
-          createdAt: message.created_at, attachments: entry.attachments, realtimeOnly: true,
+          createdAt: entry.created_at ?? message.created_at, attachments: entry.attachments, realtimeOnly: true,
         },
         ...(speech ? [realtimeReplyRow(entry.input_id, speech, { fork: true })] : []),
       ];
@@ -227,16 +227,21 @@ export function mergeRealtimeTimeline(rows, inputs) {
       ...(delivery ? [realtimeReplyRow(inputId, delivery, { fork: true })] : []),
     ];
   });
-  const replaced = new Set(overlay.map((row) => row.id));
-  const result = rows.filter((row) => !replaced.has(row.id));
-  for (const row of overlay) {
-    const instant = new Date(row.createdAt || row.speaks?.[0]?.createdAt).getTime();
-    const index = result.findIndex((existing) => (
-      new Date(existing.createdAt || existing.speaks?.[0]?.createdAt || existing.startedAt).getTime() > instant
-    ));
-    result.splice(index < 0 ? result.length : index, 0, row);
-  }
-  return result;
+  for (const row of overlay) byId.set(row.id, row);
+  return [...byId.values()];
+}
+
+function speechRowTime(row) {
+  return new Date(row.speaks?.[0]?.createdAt ?? row.createdAt ?? row.endedAt ?? NaN).getTime();
+}
+
+function chronologicalRows(rows) {
+  // Keep older records without timestamps in checkpoint order. Dated rows
+  // can cross checkpoints because the main turn ingests fork replies later.
+  const timed = rows.filter((row) => Number.isFinite(speechRowTime(row)));
+  timed.sort((left, right) => speechRowTime(left) - speechRowTime(right));
+  let index = 0;
+  return rows.map((row) => Number.isFinite(speechRowTime(row)) ? timed[index++] : row);
 }
 
 /**
@@ -268,7 +273,13 @@ export function displayRowsForView(items, mode) {
       if (["error", "failed", "skipped", "cancelled"].includes(row.status)) {
         output.push({ ...row, frontTerminal: true });
       } else if (Array.isArray(row.speaks) && row.speaks.length > 0) {
-        output.push({ ...row, frontSpeak: true });
+        if (row.speaks.length > 1 && row.speaks.some((speech) => speech.createdAt)) {
+          for (const [index, speech] of row.speaks.entries()) {
+            output.push({ ...row, id: `${row.id}-speak-${index}`, speaks: [speech], frontSpeak: true });
+          }
+        } else {
+          output.push({ ...row, frontSpeak: true });
+        }
       }
       continue;
     }
@@ -276,10 +287,11 @@ export function displayRowsForView(items, mode) {
       output.push(row);
     }
   }
+  const ordered = chronologicalRows(output);
   if (active) {
-    output.push(active.speechPreview
+    ordered.push(active.speechPreview
       ? { ...active, frontSpeak: true, speaks: [{ text: active.speechPreview, streaming: true }] }
       : { ...active, frontWorking: true });
   }
-  return output;
+  return ordered;
 }

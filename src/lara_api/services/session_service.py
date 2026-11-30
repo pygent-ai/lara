@@ -146,7 +146,10 @@ class SessionService:
             before_sequence=history_before_sequence,
         )
         if session.metadata.get("mode") == LARA_SAYS_SESSION_MODE:
-            attach_realtime_receipts(self.manager.sessions_root, session_id, history)
+            attach_realtime_receipts(
+                self.manager.sessions_root, session_id, history,
+                history_path=Path(self.manager.config.runtime_durability.history_path),
+            )
         first_sequence = int(history[0]["checkpoint_sequence"]) if history else 0
         return SessionDetailResponse(
             session=_record_from_metadata(
@@ -233,7 +236,8 @@ class SessionService:
 
 
 def attach_realtime_receipts(
-    sessions_root: Path, session_id: str, history: list[dict[str, Any]]
+    sessions_root: Path, session_id: str, history: list[dict[str, Any]],
+    *, history_path: Path | None = None,
 ) -> None:
     """Attach public reply data to the checkpoints that carry fork exchanges."""
     exchanges = {}
@@ -261,6 +265,20 @@ def attach_realtime_receipts(
                 ORDER BY sequence""",
             (f"user:{session_id}", *exchanges),
         ).fetchall()
+    request_ids = [f"fork:{row['key']}" for row in rows]
+    fork_times = {}
+    if request_ids and history_path is not None and history_path.is_file():
+        placeholders = ", ".join("?" for _ in request_ids)
+        with closing(sqlite3.connect(f"{history_path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            fork_times = {
+                request_id: (submitted_at, reply_at if status == "succeeded" else None)
+                for request_id, submitted_at, reply_at, status in db.execute(
+                    f"""SELECT request_id, submitted_at_unix_ns, updated_at_unix_ns, status
+                        FROM executions WHERE request_id IN ({placeholders})
+                        ORDER BY submitted_at_unix_ns""",
+                    request_ids,
+                )
+            }
     for row in rows:
         receipt = json.loads(row["receipt"])
         owner = receipt["reply_owner"]
@@ -271,7 +289,12 @@ def attach_realtime_receipts(
             "text": payload.get("message") or "",
             "attachments": payload.get("attachments") or [],
         }
+        submitted_at, replied_at = fork_times.get(f"fork:{row['key']}", (None, None))
+        if submitted_at:
+            entry["created_at"] = submitted_at // 1_000_000
         if row["key"] == owner:
+            if replied_at:
+                entry["reply_at"] = replied_at // 1_000_000
             reply = (receipt.get("reply") or {}).get("data") or {}
             entry["reply"] = (
                 reply.get("speak_args") or {"text": reply.get("text")}

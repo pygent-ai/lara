@@ -1153,11 +1153,22 @@ def test_history_receipts_restore_merged_fork_inputs_and_reply_attachments(tmp_p
         "kind": "pygent.v1.realtime.continuation",
         "data": {"opening_exchange_ids": [exchange_id]},
     }]
-    attach_realtime_receipts(sessions_root, "says", history)
+    from contextlib import closing
+    import sqlite3
+
+    journal_path = tmp_path / "executions.sqlite3"
+    with closing(sqlite3.connect(journal_path)) as db, db:
+        db.execute("""CREATE TABLE executions (
+            request_id TEXT, submitted_at_unix_ns INTEGER,
+            updated_at_unix_ns INTEGER, status TEXT
+        )""")
+        db.execute("INSERT INTO executions VALUES (?, ?, ?, ?)", ("fork:b", 1_000_000, 3_000_000, "succeeded"))
+    attach_realtime_receipts(sessions_root, "says", history, history_path=journal_path)
     assert history[0]["realtime_receipts"][exchange_id] == [
         {"input_id": "a", "text": "First", "attachments": []},
         {
             "input_id": "b", "text": "Second", "attachments": ["input.md"],
+            "created_at": 1, "reply_at": 3,
             "reply": {"text": "Answer", "attachments": ["report.md"]},
         },
     ]

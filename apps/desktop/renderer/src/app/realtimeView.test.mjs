@@ -257,3 +257,27 @@ test("speech previews ignore other tools and clear on a failed or silent speak",
   assert.equal(track("tool.failed", { call_id: "speech" }), "");
   assert.equal(track("model.tool_call.completed", { index: 1, name: "speak", arguments: { say_nothing: true } }), "");
 });
+
+test("fork replies interleave with individual speech by delivery time after reloading", () => {
+  const live = { id: "live", role: "assistant", status: "running" };
+  const run = { id: "run", role: "assistant", createdAt: 6_000, speaks: [
+    { text: "Before the fork replied", createdAt: 2_000 },
+    { text: "After the fork replied", createdAt: 6_000 },
+  ] };
+  const exchange = exchangeHistoryRows({
+    kind: "pygent.v1.realtime.exchange",
+    created_at: 5_000,
+    data: { input_id: "realtime-exchange:fork" },
+    content: "<user-asked>\nQuestion\n</user-asked>",
+    realtime_receipts: { "realtime-exchange:fork": [
+      { input_id: "fork", text: "Question", created_at: 1_000,
+        reply_at: 3_000, reply: { text: "Immediate reply" } },
+    ] },
+  }, "history");
+  const expected = ["interrupt-fork", "run-speak-0", "reply-fork", "run-speak-1", "live"];
+  assert.deepEqual(displayRowsForView([run, ...exchange, live], "front").map((row) => row.id), expected);
+  const overlay = [{ inputId: "fork", text: "Question", createdAt: 1_000,
+    reply: { text: "Immediate reply", createdAt: 3_000 } }];
+  assert.deepEqual(displayRowsForView(mergeRealtimeTimeline([run, live], overlay), "front").map((row) => row.id), expected);
+  assert.deepEqual(displayRowsForView([run, ...exchange, live], "back").map((row) => row.id), ["run", "live"]);
+});
