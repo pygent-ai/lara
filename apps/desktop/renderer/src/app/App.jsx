@@ -83,6 +83,7 @@ import {
 } from "./taskbarBadge.js";
 import {
   displayRowsForView,
+  createSpeechStream,
   extractSpeaksFromTurn,
   exchangeHistoryRows,
   mergeRealtimeTimeline,
@@ -984,6 +985,18 @@ export function App() {
         return next;
       };
 
+      const readSpeech = streamScopeId === LARA_SAYS_SESSION_MODE ? createSpeechStream() : null;
+      const withSpeechPreview = (items, text) => text === undefined ? items : items.map((item) =>
+        item.id === activeAssistantId && (item.speechPreview || "") !== text
+          ? { ...item, speechPreview: text }
+          : item);
+      let speechPreview = "";
+      const updateSpeechPreview = (text) => {
+        if (text === undefined || text === speechPreview) return;
+        speechPreview = text;
+        updateLiveMessages((items) => withSpeechPreview(items, text));
+      };
+
       // Stream deltas arrive in bursts faster than frames: buffer them and
       // apply once per animation frame so the transcript renders at display
       // cadence instead of once per SSE event.
@@ -996,9 +1009,12 @@ export function App() {
         }
         const events = pendingDeltaEvents;
         pendingDeltaEvents = [];
+        let nextSpeech;
         for (const event of events) {
-          projectLiveExecutionEvent(updateLiveMessages, activeAssistantId, event);
+          if (event.kind === "model.tool_call.delta") nextSpeech = readSpeech?.(event);
+          else projectLiveExecutionEvent(updateLiveMessages, activeAssistantId, event);
         }
+        updateSpeechPreview(nextSpeech);
       };
       const scheduleDeltaFlush = () => {
         if (deltaFlushQueued) {
@@ -1155,7 +1171,9 @@ export function App() {
                   setLiveEvents(streamEvents);
                 }
               }
-              const isStreamDelta = eventKind === "model.text.delta" || eventKind === "model.reasoning.delta";
+              const isStreamDelta = eventKind === "model.text.delta"
+                || eventKind === "model.reasoning.delta"
+                || (readSpeech && eventKind === "model.tool_call.delta");
               if (isStreamDelta) {
                 pendingDeltaEvents.push(data);
                 scheduleDeltaFlush();
@@ -1164,6 +1182,7 @@ export function App() {
                 // split, tool calls, completion) always read current messages.
                 flushDeltaEvents();
                 projectLiveExecutionEvent(updateLiveMessages, activeAssistantId, data);
+                if (eventKind !== "pygent.v1.realtime.speak") updateSpeechPreview(readSpeech?.(data));
               }
               // The runtime announces the ReAct boundary it drained a steering
               // input on: that is where the transcript splits and the input stops
@@ -1200,7 +1219,8 @@ export function App() {
                   const row = realtimeReplyRow(data.event_id || `${data.execution_id}-${data.sequence}`, speech);
                   const duplicate = transcripts.messages(streamSessionId).some((item) => item.id === row.id);
                   if (!duplicate) {
-                    updateLiveMessages((items) => [...items, row]);
+                    speechPreview = readSpeech?.(data) || "";
+                    updateLiveMessages((items) => [...withSpeechPreview(items, speechPreview), row]);
                     if (!isStreamSessionVisible() || document.hidden || loadViewMode(streamSessionId) === "back") {
                       setSpeakUnread((items) => ({ ...items, [streamSessionId]: (items[streamSessionId] || 0) + 1 }));
                     }
@@ -3371,7 +3391,7 @@ const MessageRow = memo(function MessageRow({ message, entering = false, activit
         <div className="avatar" aria-hidden="true">L</div>
         <div className="realtime-speak-bubbles">
           {message.speaks.filter((speech) => !speech.sayNothing).map((speech, index) => (
-            <div className="bubble realtime-speak-bubble" key={index}>
+            <div className="bubble realtime-speak-bubble" aria-busy={speech.streaming || undefined} key={index}>
               {message.forkReply && <span className="realtime-reply-label">即时回复</span>}
               {speech.text && <MarkdownContent content={speech.text} />}
               {!!speech.attachments?.length && (
@@ -3386,7 +3406,7 @@ const MessageRow = memo(function MessageRow({ message, entering = false, activit
                   ))}
                 </div>
               )}
-              <MessageMeta message={{ content: speech.text, createdAt: speech.createdAt || message.createdAt }} />
+              {!speech.streaming && <MessageMeta message={{ content: speech.text, createdAt: speech.createdAt || message.createdAt }} />}
             </div>
           ))}
         </div>

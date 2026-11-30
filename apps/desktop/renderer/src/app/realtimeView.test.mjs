@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  createSpeechStream,
   displayRowsForView,
   extractSpeaksFromTurn,
   exchangeHistoryRows,
@@ -216,4 +217,43 @@ test("isLaraSaysSession matches only the dedicated session mode", () => {
   assert.equal(isLaraSaysSession({ mode: "chat" }), false);
   assert.equal(isLaraSaysSession({}), false);
   assert.equal(isLaraSaysSession(null), false);
+});
+
+
+test("a streamed speak takes the trailing working row until delivery", () => {
+  const readSpeech = createSpeechStream();
+  const running = { id: "active", role: "assistant", status: "running" };
+  const first = { id: "first", role: "assistant", speaks: [{ text: "Earlier" }] };
+  const view = (speechPreview, prior = first) => displayRowsForView([
+    running, prior, { id: "follow-up", role: "user", content: "Question" },
+  ].map((row) => row === running ? { ...row, speechPreview } : row), "front");
+  const delta = (data) => readSpeech({ kind: "model.tool_call.delta", data: { index: 0, ...data } });
+
+  assert.equal(view("").at(-1).frontWorking, true);
+  assert.equal(delta({ name_delta: "sp", arguments_delta: '{"text":"Hel' }), "");
+  assert.equal(delta({ name_delta: "eak", call_id_delta: "call-1" }), "Hel");
+  const preview = view(delta({ arguments_delta: 'lo\\nwor' })).at(-1);
+  assert.equal(preview.id, "active");
+  assert.equal(preview.frontWorking, undefined);
+  assert.deepEqual(preview.speaks, [{ text: "Hello\nwor", streaming: true }]);
+
+  assert.equal(readSpeech({ kind: "model.tool_call.completed", data: {
+    index: 0, call_id: "call-1", name: "speak", arguments: { text: "Hello\nworld" },
+  } }), "Hello\nworld");
+  const delivered = readSpeech({ kind: "pygent.v1.realtime.speak", data: { text: "Hello\nworld" } });
+  assert.equal(delivered, "");
+  const after = view(delivered, { ...first, speaks: [{ text: "Hello\nworld" }] });
+  assert.deepEqual(after.map((row) => row.id), ["first", "follow-up", "active"]);
+  assert.equal(after.at(-1).frontWorking, true);
+  assert.equal(displayRowsForView([{ ...running, status: "success" }], "front").length, 0);
+});
+
+test("speech previews ignore other tools and clear on a failed or silent speak", () => {
+  const readSpeech = createSpeechStream();
+  const track = (kind, data) => readSpeech({ kind, data });
+  assert.equal(track("model.tool_call.delta", { index: 0, name_delta: "bash", arguments_delta: '{"text":"Secret' }), "");
+  assert.equal(track("model.tool_call.delta", { index: 1, name_delta: "speak", call_id_delta: "speech", arguments_delta: '{"attachments":["example"],"text":"A\\u00' }), "A");
+  assert.equal(track("model.tool_call.delta", { index: 1, arguments_delta: 'e9"' }), "Aé");
+  assert.equal(track("tool.failed", { call_id: "speech" }), "");
+  assert.equal(track("model.tool_call.completed", { index: 1, name: "speak", arguments: { say_nothing: true } }), "");
 });

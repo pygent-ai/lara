@@ -104,6 +104,79 @@ export function speechFromDelivery(delivery, createdAt) {
   return { text, attachments, createdAt };
 }
 
+// Decode the available prefix of the top-level text argument, stopping at an
+// incomplete escape rather than exposing JSON syntax or unrelated arguments.
+function speechTextPrefix(json) {
+  try {
+    const args = JSON.parse(json);
+    return args?.say_nothing === true || typeof args?.text !== "string" ? "" : args.text;
+  } catch {
+    // The provider has not necessarily closed its JSON object yet.
+  }
+  const tokens = /"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*"?|[{}[\]:,]|[^\s"{}[\]:,]+/g;
+  let depth = 0;
+  let previous;
+  let key;
+  let text = "";
+  for (const [token] of json.matchAll(tokens)) {
+    if (depth === 1 && (previous === "{" || previous === ",") && token.startsWith('"')) {
+      key = token === '"text"' || token === '"say_nothing"' ? token : undefined;
+    }
+    if (depth === 1 && previous === ":") {
+      if (key === '"say_nothing"' && token === "true") return "";
+      if (key === '"text"' && token.startsWith('"')) {
+        try { text = JSON.parse(token); }
+        catch {
+          try { text = JSON.parse(token + '"'); }
+          catch { return ""; }
+        }
+      }
+    }
+    if (token === "{" || token === "[") depth += 1;
+    if (token === "}" || token === "]") depth -= 1;
+    previous = token;
+  }
+  return text;
+}
+
+export function createSpeechStream() {
+  const calls = new Map();
+  return (event) => {
+    const data = event.data || {};
+    const key = data.index;
+    if (event.kind === "model.tool_call.delta") {
+      const call = calls.get(key) || { name: "", args: "", id: "" };
+      call.name += data.name_delta || "";
+      call.args += data.arguments_delta || "";
+      call.id += data.call_id_delta || "";
+      calls.set(key, call);
+    } else if (event.kind === "model.tool_call.completed") {
+      calls.delete(key);
+      if (data.name === "speak" && !data.arguments?.say_nothing) {
+        calls.set(key, { name: "speak", id: data.call_id, args: JSON.stringify(data.arguments) || "" });
+      }
+    } else if (event.kind === "pygent.v1.realtime.speak") {
+      const delivered = String(data.text || "").trim();
+      const match = [...calls].find(([, call]) => call.name === "speak" && speechTextPrefix(call.args).trim() === delivered);
+      if (match) calls.delete(match[0]);
+    } else if (["tool.completed", "tool.failed", "tool.cancelled", "tool.rejected"].includes(event.kind)) {
+      for (const [index, call] of calls) {
+        if (call.id && call.id === data.call_id) calls.delete(index);
+      }
+    } else if (["model.started", "model.output.reset", "model.attempt.failed", "model.cancelled"].includes(event.kind)) {
+      calls.clear();
+    } else {
+      return undefined;
+    }
+    for (const call of calls.values()) {
+      if (call.name !== "speak") continue;
+      const text = speechTextPrefix(call.args);
+      if (text.trim()) return text;
+    }
+    return "";
+  };
+}
+
 export function realtimeReplyRow(inputId, speech, { fork = false } = {}) {
   return { id: `reply-${inputId}`, role: "assistant", status: "done", speaks: [speech], realtimeOnly: true, forkReply: fork };
 }
@@ -184,11 +257,12 @@ export function displayRowsForView(items, mode) {
     return rows.filter((row) => !row.realtimeOnly && !isInternalMessage(row) && row.role !== "user");
   }
   const output = [];
+  let active;
   for (const row of rows) {
     if (isInternalMessage(row)) continue;
     if (row?.role === "assistant") {
       if (row.status === "running") {
-        output.push({ ...row, frontWorking: true });
+        active = row;
         continue;
       }
       if (["error", "failed", "skipped", "cancelled"].includes(row.status)) {
@@ -201,6 +275,11 @@ export function displayRowsForView(items, mode) {
     if (row?.role === "user" || row?.role === "resume" || row?.role === "automation") {
       output.push(row);
     }
+  }
+  if (active) {
+    output.push(active.speechPreview
+      ? { ...active, frontSpeak: true, speaks: [{ text: active.speechPreview, streaming: true }] }
+      : { ...active, frontWorking: true });
   }
   return output;
 }
