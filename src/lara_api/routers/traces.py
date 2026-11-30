@@ -21,6 +21,7 @@ from lara_api.services.session_activity import (
     recent_jsonl_records,
     session_activity_page,
 )
+from lara_api.services.session_service import session_service_for_scope
 
 router = APIRouter(prefix="/traces", tags=["traces"])
 
@@ -33,9 +34,11 @@ def get_session_activity(
     context: ApiContext = Depends(get_api_context),
     event_limit: int | None = None,
     after: str | None = None,
+    scope_id: str | None = None,
 ) -> SessionActivityResponse:
     try:
-        session = context.manager.load(session_id)
+        manager = session_service_for_scope(context, scope_id).manager
+        session = manager.load(session_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -65,9 +68,11 @@ def get_session_file_changes(
     session_id: str,
     context: ApiContext = Depends(get_api_context),
     turn_limit: int | None = None,
+    scope_id: str | None = None,
 ) -> SessionFileChangesResponse:
     try:
-        session = context.manager.load(session_id)
+        manager = session_service_for_scope(context, scope_id).manager
+        session = manager.load(session_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -83,9 +88,11 @@ def get_turn_patch(
     session_id: str,
     diff_id: str,
     context: ApiContext = Depends(get_api_context),
+    scope_id: str | None = None,
 ) -> TurnPatchResponse:
     try:
-        session = context.manager.load(session_id)
+        manager = session_service_for_scope(context, scope_id).manager
+        session = manager.load(session_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -106,12 +113,14 @@ def get_trace_events(
     context: ApiContext = Depends(get_api_context),
     event_limit: int | None = None,
     context_snapshot_limit: int | None = None,
+    scope_id: str | None = None,
 ) -> TraceEventsResponse:
     # A run directory can be missing while a turn is starting up. Report that as
     # a client error: an unhandled 500 is produced outside the CORS middleware,
     # so the renderer only sees an opaque "failed to fetch".
     try:
-        run_ref = context.manager.find_case_run(session_id, case_run_id)
+        manager = session_service_for_scope(context, scope_id).manager
+        run_ref = manager.find_case_run(session_id, case_run_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -119,7 +128,7 @@ def get_trace_events(
     store = EventStore(run_ref)
     events, events_total = _latest_jsonl_items(store.events_path, event_limit)
     snapshots, snapshots_total = _context_snapshots(
-        context,
+        manager.config.runtime_durability.history_path,
         run_ref.run_dir,
         session_id=session_id,
         case_run_id=case_run_id,
@@ -138,7 +147,7 @@ def get_trace_events(
 
 
 def _context_snapshots(
-    context: ApiContext,
+    history_path: str,
     run_dir: str,
     *,
     session_id: str,
@@ -155,7 +164,7 @@ def _context_snapshots(
     ).get("runtime_execution_id")
     if not execution_id:
         return [], 0
-    journal = ModelRequestJournal(context.config.runtime_durability.history_path)
+    journal = ModelRequestJournal(history_path)
     snapshots, snapshots_total = journal.list_window(execution_id, limit=limit)
     return [
         {**snapshot, "session_id": session_id, "case_run_id": case_run_id}

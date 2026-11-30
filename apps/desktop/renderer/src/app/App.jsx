@@ -84,12 +84,14 @@ import {
 import {
   displayRowsForView,
   extractSpeaksFromTurn,
+  exchangeHistoryRows,
+  mergeRealtimeTimeline,
+  realtimeReplyRow,
+  speechFromDelivery,
   isLaraSaysSession,
-  isSpeakToolCall,
   LARA_SAYS_SESSION_MODE,
   loadViewMode,
   normalizeViewMode,
-  speakArguments,
   storeViewMode,
 } from "./realtimeView.js";
 
@@ -191,6 +193,8 @@ export function App() {
   const [historyEarlier, setHistoryEarlier] = useState({ remaining: 0, loading: false });
   const [activityCollapseToken, setActivityCollapseToken] = useState(0);
   const [pendingSteerings, setPendingSteerings] = useState({});
+  const [realtimeInputs, setRealtimeInputs] = useState([]);
+  const [saysDetailsOpen, setSaysDetailsOpen] = useState(false);
   const [traceEvents, setTraceEvents] = useState([]);
   const [traceWindow, setTraceWindow] = useState(EMPTY_TRACE_WINDOW);
   const [liveEvents, setLiveEvents] = useState([]);
@@ -231,6 +235,7 @@ export function App() {
   // ref keeps keystrokes from re-rendering the whole App, while ChatPane —
   // which remounts on every session switch — re-reads it on mount.
   const composerDraftsRef = useRef(new Map());
+  const deliveryRetries = useRef(new Map());
   const sessionLiveEventsRef = useRef(new Map());
   const activeExecutionsRef = useRef(new Map());
   const sessionLoadTokenRef = useRef(0);
@@ -245,7 +250,17 @@ export function App() {
 
   const activeSessionId = activeSession?.session_id || "";
   const readActiveMessages = useCallback(() => transcripts.messages(activeSessionId), [transcripts, activeSessionId]);
-  const messages = useSyncExternalStore(transcripts.subscribe, readActiveMessages, readActiveMessages);
+  const transcript = useSyncExternalStore(transcripts.subscribe, readActiveMessages, readActiveMessages);
+  const isSays = isLaraSaysSession(activeSession);
+  const messages = useMemo(
+    () => isSays ? mergeRealtimeTimeline(transcript, realtimeInputs) : transcript,
+    [isSays, transcript, realtimeInputs],
+  );
+  const traceCollapsed = isSays ? !saysDetailsOpen : layout.traceCollapsed;
+
+  useEffect(() => {
+    traceCollapsedRef.current = traceCollapsed;
+  }, [traceCollapsed]);
   const running = Boolean(activeSessionId && runningSessionIds[activeSessionId]);
   const activeSessionListRecord = useMemo(
     () => flattenSessionGroups(sessionGroups).find((session) => session.session_id === activeSessionId) || null,
@@ -269,7 +284,7 @@ export function App() {
   // Session-wide tool and file history comes from the append-only session
   // logs and keeps following them while the turn runs; the live stream only
   // overlays the calls still in flight, which the feed has not recorded yet.
-  const activityFeed = useActivityFeed({ api, sessionId: activeSessionId, running });
+  const activityFeed = useActivityFeed({ api, sessionId: activeSessionId, scopeId: activeSession?.scope_id, running });
   const visibleActivityEvents = useMemo(
     () => dedupeTraceEvents([...activityFeed.events, ...liveEvents]),
     [activityFeed.events, liveEvents],
@@ -326,6 +341,7 @@ export function App() {
       const traceResponse = runId
         ? await api
           .getTraceEvents(session.session_id, runId, {
+            scopeId: session.scope_id,
             eventLimit: TRACE_EVENT_LIMIT,
             // Collapsed panel skips the snapshot payloads entirely: every
             // journal snapshot row carries a full request context.
@@ -367,12 +383,12 @@ export function App() {
   // for the open session.
   useEffect(() => {
     const wasCollapsed = prevTraceCollapsedRef.current;
-    prevTraceCollapsedRef.current = layout.traceCollapsed;
-    if (!wasCollapsed || layout.traceCollapsed || !activeSession?.session_id) {
+    prevTraceCollapsedRef.current = traceCollapsed;
+    if (!wasCollapsed || traceCollapsed || !activeSession?.session_id) {
       return;
     }
     void loadTrace(activeSession, traceLoadTokenRef.current);
-  }, [activeSession, layout.traceCollapsed, loadTrace]);
+  }, [activeSession, traceCollapsed, loadTrace]);
 
   const loadFileChanges = useCallback(
     async (sessionId) => {
@@ -380,7 +396,7 @@ export function App() {
         return;
       }
       try {
-        const response = await api.getFileChanges(sessionId);
+        const response = await api.getFileChanges(sessionId, { scopeId: activeSession?.scope_id });
         // Ignore a response for a session the user already left.
         if (activeSessionIdRef.current === sessionId) {
           setFileChanges(response.turns || []);
@@ -390,7 +406,7 @@ export function App() {
         // the next tick retries, so no user-facing error is warranted.
       }
     },
-    [api],
+    [api, activeSession?.scope_id],
   );
 
   // Load the summaries on session switch; while the session runs, poll so
@@ -429,11 +445,15 @@ export function App() {
         return;
       }
       setDiffFocus({ diffId, token: Date.now() });
+      if (isSays) {
+        setSaysDetailsOpen(true);
+        return;
+      }
       setLayout((current) => (current.traceCollapsed
         ? toggleTrace(current, { compact: current.compact })
         : current));
     },
-    [],
+    [isSays],
   );
 
   const loadSession = useCallback(
@@ -508,6 +528,9 @@ export function App() {
       // racing background attempt).
       activeSessionSync.observeDetail(detail);
       transcripts.setHistory(sessionId, nextMessages);
+      if (isLaraSaysSession(loadedSession) && !runningSessionIdsRef.current[sessionId]) {
+        transcripts.clearLive(sessionId);
+      }
       const resolvedMessages = transcripts.messages(sessionId);
       setPendingSteerings((items) => reconcilePendingSteerings(items, sessionId, resolvedMessages));
       // The collapse token folds a freshly rendered historical view; a session
@@ -861,7 +884,7 @@ export function App() {
       if (laraSays) {
         await handleSelectSession(laraSays.session, laraSays.scope);
         const sessionId = laraSays.session.session_id;
-        if (sessionId) {
+        if (sessionId && loadViewMode(sessionId) === "front") {
           setSpeakUnread((items) => ({ ...items, [sessionId]: 0 }));
         }
         return;
@@ -994,7 +1017,7 @@ export function App() {
           // A resume carries no user input: the transcript shows only the
           // system reminder line before the assistant turn continues.
           ...(resume ? [{ id: `resume-${Date.now()}`, role: "resume" }] : [{
-            id: `user-${Date.now()}`,
+            id: `${assistantId}-user`,
             role: "user",
             content: message,
             createdAt: Date.now(),
@@ -1158,31 +1181,30 @@ export function App() {
                 }
                 setPendingSteerings((items) => resolvePendingSteering(items, streamSessionId, inputId));
               }
+              if (
+                streamScopeId === LARA_SAYS_SESSION_MODE &&
+                eventKind === "pygent.v1.runtime.message" &&
+                eventData.role === "user" &&
+                eventData.data?.input_id
+              ) {
+                const inputId = String(eventData.data.input_id);
+                if (!eventData.kind?.includes(".realtime.")) {
+                  updateLiveMessages((items) => items.map((item) =>
+                    item.id === `${assistantId}-user` ? { ...item, inputId } : item));
+                }
+              }
               if (eventKind === "pygent.v1.realtime.speak") {
-                // The proactive-speak bubble (D-RT12): append to the live
-                // transcript; unread accrues when the session is not on the
-                // front view.
-                const speakData = eventData || {};
-                const speakRow = {
-                  id: `speak-${streamSessionId}-${Date.now()}`,
-                  role: "assistant",
-                  status: "done",
-                  content: "",
-                  speaks: [{
-                    text: String(speakData.text || ""),
-                    attachments: Array.isArray(speakData.attachments)
-                      ? speakData.attachments.map((item) => String(item))
-                      : [],
-                    sayNothing: false,
-                  }],
-                  frontSpeak: true,
-                };
-                updateLiveMessages((items) => [...items, speakRow]);
-                if (loadViewMode(streamSessionId) !== "front") {
-                  setSpeakUnread((items) => ({
-                    ...items,
-                    [streamSessionId]: (items[streamSessionId] || 0) + 1,
-                  }));
+                const createdAt = Number(data.timestamp_unix_ns) / 1e6 || Date.now();
+                const speech = speechFromDelivery(eventData, createdAt);
+                if (speech) {
+                  const row = realtimeReplyRow(data.event_id || `${data.execution_id}-${data.sequence}`, speech);
+                  const duplicate = transcripts.messages(streamSessionId).some((item) => item.id === row.id);
+                  if (!duplicate) {
+                    updateLiveMessages((items) => [...items, row]);
+                    if (!isStreamSessionVisible() || document.hidden || loadViewMode(streamSessionId) === "back") {
+                      setSpeakUnread((items) => ({ ...items, [streamSessionId]: (items[streamSessionId] || 0) + 1 }));
+                    }
+                  }
                 }
               }
               if (eventKind === "pygent.v1.approval.requested") {
@@ -1228,7 +1250,7 @@ export function App() {
         // would remount every activity block collapsed. Any other ending
         // commits it as the session's transcript until the reload below (or
         // the next visit) replaces it with persisted history.
-        if (streamSessionId && finalStatus !== "Skipped") {
+        if (streamSessionId && (finalStatus !== "Skipped" || streamScopeId === LARA_SAYS_SESSION_MODE)) {
           transcripts.commitLive(streamSessionId);
         }
         if (streamSessionId && currentSessionId === streamSessionId) {
@@ -1365,44 +1387,34 @@ export function App() {
   // follow loop attaches to once the running one ends.
   const handleSteering = useCallback(async (message, inputId, attachments = []) => {
     const sessionId = activeSessionIdRef.current;
-    if (!sessionId || !runningSessionIdsRef.current[sessionId]) {
+    if (!sessionId || (!isSays && !runningSessionIdsRef.current[sessionId])) {
       throw new Error("执行尚未连接或已经结束，请稍后重试。");
     }
     const scopeId = activeSession?.scope_id;
-    // Show the chip before the POST resolves: immediate steering can drain the
-    // input and emit its boundary while the request is still in flight, and a
-    // chip added after that boundary event would never be resolved.
-    setPendingSteerings((items) => addPendingSteering(items, sessionId, { inputId, text: message, attachments }));
+    const updateInput = (patch) => setRealtimeInputs((items) =>
+      items.map((item) => item.inputId === inputId ? { ...item, ...patch } : item));
+    if (isSays) {
+      setRealtimeInputs((items) => items.some((item) => item.inputId === inputId)
+        ? items.map((item) => item.inputId === inputId ? { ...item, state: "sending" } : item)
+        : [...items, { inputId, text: message, attachments, createdAt: Date.now(), state: "sending" }]);
+    } else {
+      setPendingSteerings((items) => addPendingSteering(items, sessionId, { inputId, text: message, attachments }));
+    }
+
     let receipt;
     try {
       receipt = await api.deliverMessage(sessionId, { scopeId, inputId, message, attachments });
     } catch (err) {
-      setPendingSteerings((items) => resolvePendingSteering(items, sessionId, inputId));
+      if (isSays) updateInput({ state: "failed" });
+      else setPendingSteerings((items) => resolvePendingSteering(items, sessionId, inputId));
       throw err;
     }
-    if (receipt?.mode === "interrupt") {
-      const reply = receipt.reply || {};
-      if (!reply.say_nothing) {
-        // The fork reply is transient: it renders as a speak bubble and never
-        // hits the journal; the running turn receives the exchange envelope.
-        const forkRow = {
-          id: `fork-${inputId}`,
-          role: "assistant",
-          status: "done",
-          content: "",
-          speaks: [{
-            text: String(reply.text || ""),
-            attachments: Array.isArray(reply.attachments) ? reply.attachments.map((item) => String(item)) : [],
-            sayNothing: false,
-          }],
-          frontSpeak: true,
-        };
-        transcripts.updateLive(sessionId, (items) => [...items, forkRow]);
+    if (isSays) {
+      const reply = speechFromDelivery(receipt?.reply, Date.now());
+      updateInput({ reply, state: reply ? "replied" : receipt?.mode === "turn" ? "queued" : "received" });
+      if (reply && (activeSessionIdRef.current !== sessionId || document.hidden || loadViewMode(sessionId) === "back")) {
+        setSpeakUnread((items) => ({ ...items, [sessionId]: (items[sessionId] || 0) + 1 }));
       }
-      if (activeSessionIdRef.current === sessionId) {
-        setNotice("已在不打断工作的情况下回复你。");
-      }
-      setPendingSteerings((items) => resolvePendingSteering(items, sessionId, inputId));
       return;
     }
     if (receipt?.mode === "turn") {
@@ -1421,7 +1433,7 @@ export function App() {
     if (activeSessionIdRef.current === sessionId) {
       setNotice("指令已送达，将打断当前步骤并立即生效。");
     }
-  }, [activeSession?.scope_id, api, transcripts]);
+  }, [activeSession?.scope_id, api, isSays]);
 
   const handleCancelTurn = useCallback(async () => {
     const sessionId = activeSessionIdRef.current;
@@ -1519,8 +1531,12 @@ export function App() {
     }
   }, [api, refreshWorkbench, settings.workspace_root]);
 
-  const appClassName = appLayoutClassName(layout);
-  const fittedWidths = fitPanelWidths(panelWidths, layout, workbenchWidth);
+  const visibleLayout = { ...layout, traceCollapsed };
+  const appClassName = `${appLayoutClassName(visibleLayout)}${isSays ? " says-session" : ""}`;
+  const fittedWidths = fitPanelWidths(panelWidths, visibleLayout, workbenchWidth);
+  const toggleDetails = () => isSays
+    ? setSaysDetailsOpen((open) => !open)
+    : setLayout((current) => toggleTrace(current, { compact: current.compact }));
   function resizePanel(side, width) {
     const other = side === "history" ? fittedWidths.trace : fittedWidths.history;
     const [minimum, maximum] = PANEL_LIMITS[side];
@@ -1543,10 +1559,10 @@ export function App() {
   }
 
   return (
-    <main ref={workbenchRef} aria-label="Workbench" className={`${appClassName}${resizingPanel ? " resizing-panels" : ""}`} style={{ "--history-width": `${fittedWidths.history}px`, "--trace-width": `${fittedWidths.trace}px` }}>
+    <main ref={workbenchRef} aria-label="Workbench" className={`${appClassName}${resizingPanel ? " resizing-panels" : ""}`} style={{ "--history-width": `${fittedWidths.history}px`, "--trace-width": `${isSays && traceCollapsed ? 0 : fittedWidths.trace}px` }}>
       <div className="workbench-content" hidden={settingsOpen}>
       {!layout.historyCollapsed && <PanelDivider side="history" width={fittedWidths.history} max={Math.max(200, Math.min(480, workbenchWidth - fittedWidths.trace - 320))} onResize={(width) => resizePanel("history", width)} onDragging={setResizingPanel} />}
-      {!layout.traceCollapsed && <PanelDivider side="trace" width={fittedWidths.trace} max={Math.max(260, Math.min(720, workbenchWidth - fittedWidths.history - 320))} onResize={(width) => resizePanel("trace", width)} onDragging={setResizingPanel} />}
+      {!traceCollapsed && <PanelDivider side="trace" width={fittedWidths.trace} max={Math.max(260, Math.min(720, workbenchWidth - fittedWidths.history - 320))} onResize={(width) => resizePanel("trace", width)} onDragging={setResizingPanel} />}
       <SessionSidebar
         speakUnreadTotal={speakUnreadTotal}
         laraSays={laraSays}
@@ -1580,6 +1596,7 @@ export function App() {
       /> : <ChatPane
         key={activeSessionId || "new-chat"}
         composerDrafts={composerDraftsRef.current}
+        deliveryRetries={deliveryRetries.current}
         activeSession={activeSession}
         messages={messages}
         historyRemaining={historyEarlier.remaining}
@@ -1602,7 +1619,9 @@ export function App() {
         onApproval={handleApproval}
         onCompressContext={handleCompressContext}
         liveContextUsage={liveContextUsage[activeSessionId] || null}
-        realtimeInteractionEnabled={isLaraSaysSession(activeSession)}
+        realtimeInteractionEnabled={isSays}
+        detailsOpen={!traceCollapsed}
+        onToggleDetails={toggleDetails}
         speakUnreadCount={speakUnread[activeSessionId] || 0}
         onMarkSpeakRead={(sessionId) => {
           if (!sessionId) return;
@@ -1631,7 +1650,7 @@ export function App() {
       {activeView === "chat" ? <TracePanel
         api={api}
         activeSession={activeSession}
-        collapsed={layout.traceCollapsed}
+        collapsed={traceCollapsed}
         contextSnapshots={contextSnapshots}
         events={visibleTraceEvents}
         activityEvents={visibleActivityEvents}
@@ -1640,9 +1659,7 @@ export function App() {
         settings={settings}
         fileChanges={fileChanges}
         diffFocus={diffFocus}
-        onToggle={() =>
-          setLayout((current) => toggleTrace(current, { compact: current.compact }))
-        }
+        onToggle={toggleDetails}
       /> : <aside className="trace automation-aside"><CalendarClock size={26} /><strong>后台运行</strong><p>Lara Desktop 保持运行时，任务会在计划时间自动开始。</p></aside>}
       </div>
       {(error || notice) && (
@@ -2308,7 +2325,7 @@ export function computeEnteringMessageIds(previous, sessionId, messages) {
   return new Set(messages.slice(previous.ids.length).map((message) => message.id));
 }
 
-export function ChatPane({ activeSession, messages, historyRemaining = 0, historyLoading = false, onLoadEarlier, activityCollapseToken, settings, status, running, steeringReady = false, approvals, pendingSteerings = [], api, onSendMessage, onForkSession, onSteering, onCancelTurn, onApproval, onCompressContext = () => {}, liveContextUsage = null, projects = [], onSelectProject, onChooseProject, onChangePermissions, pendingNewModelGroup = "", pendingNewModelKey = "", onSelectNewModel = () => {}, pendingNewSessionScope = "", onChangeModel = () => {}, composerDrafts = new Map(), fileChanges = [], onOpenFileChange = () => {}, speakUnreadCount = 0, onMarkSpeakRead = () => {}, realtimeInteractionEnabled = false }) {
+export function ChatPane({ activeSession, messages, historyRemaining = 0, historyLoading = false, onLoadEarlier, activityCollapseToken, settings, status, running, steeringReady = false, approvals, pendingSteerings = [], api, onSendMessage, onForkSession, onSteering, onCancelTurn, onApproval, onCompressContext = () => {}, liveContextUsage = null, projects = [], onSelectProject, onChooseProject, onChangePermissions, pendingNewModelGroup = "", pendingNewModelKey = "", onSelectNewModel = () => {}, pendingNewSessionScope = "", onChangeModel = () => {}, composerDrafts = new Map(), deliveryRetries = new Map(), fileChanges = [], onOpenFileChange = () => {}, speakUnreadCount = 0, onMarkSpeakRead = () => {}, realtimeInteractionEnabled = false, detailsOpen = false, onToggleDetails = () => {} }) {
   const empty = messages.length === 0;
   // A paused session (last run ended resumably) offers one-click continue on
   // an empty send; while it runs, the composer is in steering mode instead.
@@ -2360,7 +2377,7 @@ export function ChatPane({ activeSession, messages, historyRemaining = 0, histor
     [fileChanges, runningCaseRunId],
   );
   const sendingRef = useRef(false);
-  const pendingSteeringRef = useRef(null);
+
   // The active session is already on its own workspace, so the fork passes
   // only the scope id; the App handler skips its project-switch branch.
   const handleForkAtMessage = useCallback(
@@ -2408,8 +2425,7 @@ export function ChatPane({ activeSession, messages, historyRemaining = 0, histor
     setAwayFromLatest(false);
   }, []);
   const [visibleMessageLimit, setVisibleMessageLimit] = useState(INITIAL_TRANSCRIPT_MESSAGE_LIMIT);
-  const chatTitle = activeSession?.title || "选择或创建会话";
-  const realtimeSessionId = activeSession?.session_id || "";
+  const chatTitle = realtimeInteractionEnabled ? "Lara说" : activeSession?.title || "选择或创建会话";
   const [realtimeViewMode, setRealtimeViewModeState] = useState(
     () => loadViewMode(activeSession?.session_id),
   );
@@ -2420,22 +2436,16 @@ export function ChatPane({ activeSession, messages, historyRemaining = 0, histor
     const next = normalizeViewMode(mode);
     setRealtimeViewModeState(next);
     storeViewMode(activeSession?.session_id, next);
-    if (next === "front") {
+    if (next === "front" && followTranscriptRef.current) {
       onMarkSpeakRead?.(activeSession?.session_id);
     }
   }, [activeSession?.session_id, onMarkSpeakRead]);
   const visibleMessages = useMemo(
-    () => latestItems(messages, visibleMessageLimit),
-    [messages, visibleMessageLimit],
+    () => displayRowsForView(messages, realtimeInteractionEnabled ? realtimeViewMode : "off"),
+    [messages, realtimeInteractionEnabled, realtimeViewMode],
   );
-  const displayMessages = useMemo(
-    () => displayRowsForView(
-      visibleMessages,
-      realtimeInteractionEnabled ? realtimeViewMode : "off",
-    ),
-    [visibleMessages, realtimeViewMode, realtimeInteractionEnabled],
-  );
-  const hiddenMessageCount = Math.max(0, messages.length - visibleMessages.length);
+  const displayMessages = latestItems(visibleMessages, visibleMessageLimit);
+  const hiddenMessageCount = Math.max(0, visibleMessages.length - displayMessages.length);
 
   // Loading an older history page prepends display items; the visible window
   // must grow by exactly those items in the same paint, or the user sees
@@ -2573,8 +2583,11 @@ export function ChatPane({ activeSession, messages, historyRemaining = 0, histor
       return;
     }
     setConfigError("");
-    if (running) {
-      if (!steeringReady) return;
+    const attachmentKey = JSON.stringify(attachments);
+    const previous = deliveryRetries.get(activeSession?.session_id);
+    const retry = previous?.text === text && previous.attachmentKey === attachmentKey;
+    if (running || (realtimeInteractionEnabled && retry)) {
+      if (running && !steeringReady && !retry) return;
       // An empty composer shows the stop action, so Enter must not send an
       // empty steering instruction behind the user's back.
       if (!text && !attachments.length) return;
@@ -2582,14 +2595,13 @@ export function ChatPane({ activeSession, messages, historyRemaining = 0, histor
       setSending(true);
       // The input id also keys the runtime's idempotency window, so a failed
       // submit retries the same input; a cleared composer starts a new one.
-      if (pendingSteeringRef.current?.text !== text || pendingSteeringRef.current?.attachments !== attachments) {
-        pendingSteeringRef.current = { text, inputId: crypto.randomUUID() };
-      }
+      const input = retry ? previous : { text, attachmentKey, inputId: crypto.randomUUID() };
+      deliveryRetries.set(activeSession.session_id, input);
       try {
-        await onSteering(text, pendingSteeringRef.current.inputId, attachments);
+        await onSteering(text, input.inputId, attachments);
         updateDraft("");
         setPendingAttachments([]);
-        pendingSteeringRef.current = null;
+        deliveryRetries.delete(activeSession?.session_id);
         followTranscriptRef.current = true;
       } catch (err) {
         setConfigError(readableError(err));
@@ -2601,6 +2613,7 @@ export function ChatPane({ activeSession, messages, historyRemaining = 0, histor
     }
     // A paused session resumes on an empty send; typing a message starts a
     // new turn on top of the same conversation either way.
+    deliveryRetries.delete(activeSession?.session_id);
     const resume = !text && !attachments.length && resumable;
     if (!text && !attachments.length && !resume) {
       return;
@@ -2695,24 +2708,27 @@ export function ChatPane({ activeSession, messages, historyRemaining = 0, histor
   }
 
   return (
-    <section className={`chat${empty ? " chat-empty" : ""}`} aria-label="对话">
+    <section className={`chat${empty ? " chat-empty" : ""}${realtimeInteractionEnabled ? " realtime-chat" : ""}`} aria-label={realtimeInteractionEnabled ? "Lara说" : "对话"}>
       <header className="chat-header">
         <div className="chat-title">
           <h2 title={chatTitle}>{chatTitle}</h2>
           <p>
-            <span title={settings.workspace_root}>{activeSession?.scope_id === "conversation" ? "独立对话" : shortPath(settings.workspace_root) || "未选择项目"}</span>
+            <span title={settings.workspace_root}>{realtimeInteractionEnabled ? "独立会话" : activeSession?.scope_id === "conversation" ? "独立对话" : shortPath(settings.workspace_root) || "未选择项目"}</span>
             <span aria-hidden="true"> · </span>{activeSession?.model_group_name || settings.default_model_group || "未配置组"}
             <span aria-hidden="true"> / </span>{activeSession?.selected_model_key || primaryModel(settings)}
           </p>
         </div>
         {/* Remounts on status change so the entrance animation marks each transition. */}
         {realtimeInteractionEnabled && (
-          <div className="realtime-view-toggle" role="tablist" aria-label="视图切换">
-            <button type="button" className={realtimeViewMode === "front" ? "active" : ""} onClick={() => changeRealtimeViewMode("front")}>对话</button>
-            <button type="button" className={realtimeViewMode === "back" ? "active" : ""} onClick={() => changeRealtimeViewMode("back")}>后台</button>
+          <div className="realtime-view-toggle" role="group" aria-label="视图切换">
+            <button type="button" className={realtimeViewMode === "front" ? "active" : ""} aria-pressed={realtimeViewMode === "front"} onClick={() => changeRealtimeViewMode("front")}>对话</button>
+            <button type="button" className={realtimeViewMode === "back" ? "active" : ""} aria-pressed={realtimeViewMode === "back"} onClick={() => changeRealtimeViewMode("back")}>后台</button>
           </div>
         )}
-        <div key={status} className={`status-pill ${statusTone(status)}`}>{statusLabel(status)}</div>
+        {realtimeInteractionEnabled && (
+          <button type="button" className="realtime-details-toggle" aria-expanded={detailsOpen} onClick={onToggleDetails}>执行详情</button>
+        )}
+        <div key={status} className={`status-pill ${statusTone(status)}`}>{realtimeInteractionEnabled && running ? "任务进行中" : statusLabel(status)}</div>
       </header>
 
       <div className="transcript" ref={transcriptRef} onScroll={(event) => {
@@ -2757,10 +2773,10 @@ export function ChatPane({ activeSession, messages, historyRemaining = 0, histor
             <MessageRow message={message} entering={enteringMessageIds.has(message.id)} activityCollapseToken={activityCollapseToken} api={api} scopeId={selectedScope} onForkAtMessage={handleForkAtMessage} fileChanges={fileChanges} onOpenFileChange={onOpenFileChange} viewMode={realtimeInteractionEnabled ? realtimeViewMode : "off"} />
           </MediaSourceScopeContext.Provider>
         ))}
-        {pendingSteerings.map((item) => (
+        {!realtimeInteractionEnabled && pendingSteerings.map((item) => (
           <article className="message user message-enter pending-steering" key={`pending-${item.inputId}`}>
             <div className="bubble">
-              <span className="pending-steering-label">{pendingSteeringLabel(item, realtimeInteractionEnabled)}</span>
+              <span className="pending-steering-label">{pendingSteeringLabel(item)}</span>
               {item.text}
               {Array.isArray(item.attachments) && item.attachments.length > 0 && (
                 <span className="message-attachments">
@@ -2788,8 +2804,11 @@ export function ChatPane({ activeSession, messages, historyRemaining = 0, histor
         </aside>
       ))}
 
-      <footer className="composer">
-        {messages.length === 0 && (
+      <footer className={`composer${realtimeInteractionEnabled ? " realtime-composer" : ""}`}>
+        {empty && realtimeInteractionEnabled && status === "Loading" && (
+          <p className="realtime-history-loading" role="status">正在加载对话…</p>
+        )}
+        {empty && !(realtimeInteractionEnabled && status === "Loading") && (
           <div className="welcome">
             <span className="welcome-eyebrow">LARA WORKSPACE</span>
             <h3>从一个任务开始</h3>
@@ -2798,7 +2817,7 @@ export function ChatPane({ activeSession, messages, historyRemaining = 0, histor
           </div>
         )}
 
-        {awayFromLatest && <button className="jump-latest" type="button" onClick={() => pinTranscriptToLatest(true)}><ArrowDown size={14} />回到最新</button>}
+        {awayFromLatest && <button className="jump-latest" type="button" onClick={() => { pinTranscriptToLatest(true); if (realtimeInteractionEnabled && realtimeViewMode === "front") onMarkSpeakRead(activeSession?.session_id); }}><ArrowDown size={14} aria-hidden="true" />{speakUnreadCount && realtimeInteractionEnabled ? `${speakUnreadCount} 条新发言` : "回到最新"}</button>}
         {running && liveRunSummary && (
           <div className="composer-turn-changes" role="status">
             <FileDiff size={14} aria-hidden="true" />
@@ -2828,7 +2847,7 @@ export function ChatPane({ activeSession, messages, historyRemaining = 0, histor
             ref={composerRef}
             aria-label="任务内容"
             disabled={sending || configuring}
-            placeholder={running ? (steeringReady ? (realtimeInteractionEnabled ? "随时插话，Lara 会在不打断工作的情况下回复…" : "追加指令，立即打断当前步骤并调整方向…") : "正在连接执行，可以先输入…") : resumable ? "会话已暂停：点击发送继续上次任务，或输入新指令…" : "描述任务，或继续追问…"}
+            placeholder={running ? (steeringReady ? (realtimeInteractionEnabled ? "输入追问…" : "追加指令，立即打断当前步骤并调整方向…") : "正在连接执行，可以先输入…") : resumable ? "会话已暂停：点击发送继续上次任务，或输入新指令…" : "描述任务，或继续追问…"}
             value={draft}
             onChange={(event) => updateDraft(event.target.value)}
             onPaste={handleComposerPaste}
@@ -2841,9 +2860,9 @@ export function ChatPane({ activeSession, messages, historyRemaining = 0, histor
           />
         </div>
         <div className="composer-context">
-          {!empty ? <span className="composer-option" title={selectedScope === "conversation" ? "独立对话" : selectedScope.slice(8)}>
+          {!empty ? <span className="composer-option" title={realtimeInteractionEnabled ? "Lara说" : selectedScope === "conversation" ? "独立对话" : selectedScope.slice(8)}>
             <FolderCode size={14} aria-hidden="true" />
-            {selectedScope === "conversation" ? "独立对话" : projects.find((project) => scopeIdFromWorkspace(project.workspace_root) === selectedScope)?.label || shortPath(selectedScope.slice(8))}
+            {realtimeInteractionEnabled ? "Lara说" : selectedScope === "conversation" ? "独立对话" : projects.find((project) => scopeIdFromWorkspace(project.workspace_root) === selectedScope)?.label || shortPath(selectedScope.slice(8))}
           </span> : <ComposerMenu label="任务项目" icon={<FolderCode size={14} aria-hidden="true" />} value={selectedScope} disabled={running || configuring} onChange={(value) => {
               if (value === "browse") void configure(() => onChooseProject());
               else void configure(() => onSelectProject(value === "conversation" ? { scope_id: "conversation" } : { scope_id: value, workspace_root: value.slice(8) }));
@@ -2877,7 +2896,7 @@ export function ChatPane({ activeSession, messages, historyRemaining = 0, histor
             <button className="attach" aria-label="添加附件" title="添加工作区文件作为附件（图片/视频原生识别，其他文件转 XML）" disabled={sending || configuring || pendingAttachments.length >= 10} type="button" onClick={() => fileInputRef.current?.click()}>
               <Paperclip aria-hidden="true" />
             </button>
-            {(uploadingCount > 0 || running || resumable) && <span className="composer-hint">{uploadingCount > 0 ? `正在上传附件…（${uploadingCount}）` : running ? (steeringReady ? (realtimeInteractionEnabled ? "Enter 发送 · 立即得到回复，不打断工作" : "Enter 发送 · 立即打断当前步骤") : "正在连接执行，连接后可发送") : "点击发送继续上次任务 · 输入文字则开始新指令"}</span>}
+            {(uploadingCount > 0 || running || resumable) && <span className="composer-hint">{uploadingCount > 0 ? `正在上传附件…（${uploadingCount}）` : running ? (steeringReady ? (realtimeInteractionEnabled ? "Enter 发送 · 可在任务运行时追问" : "Enter 发送 · 立即打断当前步骤") : "正在连接执行，连接后可发送") : "点击发送继续上次任务 · 输入文字则开始新指令"}</span>}
             <ContextGauge
               usedTokens={contextUsedTokens}
               totalTokens={settings.context_window}
@@ -3337,37 +3356,37 @@ const MessageRow = memo(function MessageRow({ message, entering = false, activit
     );
   }
 
+  if (viewMode === "front" && message.frontTerminal) {
+    const stopped = ["skipped", "cancelled"].includes(message.status);
+    return (
+      <article className="message assistant realtime-terminal" data-message-id={message.id}>
+        <div className="bubble" role="status">{stopped ? "任务已停止" : "任务执行失败，详情可在后台查看"}</div>
+      </article>
+    );
+  }
+
   if (viewMode === "front" && message.frontSpeak) {
-    const speaks = Array.isArray(message.speaks) ? message.speaks : [];
-    const delivered = speaks.filter((speak) => !speak.sayNothing);
-    if (delivered.length === 0) {
-      // A deliberate pure-silent decision: one muted marker, nothing delivered.
-      return (
-        <article className={`message assistant realtime-speak${entering ? " message-enter" : ""}`} data-message-id={message.id}>
-          <div className="avatar">L</div>
-          <div className="bubble realtime-speak-bubble muted">
-            <span className="realtime-speak-text">（决定暂不打扰你）</span>
-          </div>
-        </article>
-      );
-    }
-    // A turn may deliver several speaks (progress updates then the final
-    // answer): each one is its own bubble, in delivery order.
     return (
       <article className={`message assistant realtime-speak${entering ? " message-enter" : ""}`} data-message-id={message.id}>
-        <div className="avatar">L</div>
+        <div className="avatar" aria-hidden="true">L</div>
         <div className="realtime-speak-bubbles">
-          {delivered.map((speak, index) => (
+          {message.speaks.filter((speech) => !speech.sayNothing).map((speech, index) => (
             <div className="bubble realtime-speak-bubble" key={index}>
-              {/* Speak text is markdown: reuse the chat transcript renderer. */}
-              {speak.text ? <div className="realtime-speak-text"><MarkdownContent content={speak.text} /></div> : null}
-              {Array.isArray(speak.attachments) && speak.attachments.length > 0 ? (
+              {message.forkReply && <span className="realtime-reply-label">即时回复</span>}
+              {speech.text && <MarkdownContent content={speech.text} />}
+              {!!speech.attachments?.length && (
                 <div className="realtime-speak-attachments">
-                  {speak.attachments.map((item) => (
-                    <span key={item} className="realtime-speak-attachment">{item}</span>
+                  {speech.attachments.map((path) => (
+                    <a key={path} className="realtime-speak-attachment" href={api?.speechAttachmentUrl?.(path)} download title={path}>
+                      {isUploadedAttachment(path)
+                        ? <AttachmentPreview api={api} scopeId={scopeId} path={path} variant="message" />
+                        : <Paperclip size={14} aria-hidden="true" />}
+                      <span>{attachmentDisplayName(path)}</span>
+                    </a>
                   ))}
                 </div>
-              ) : null}
+              )}
+              <MessageMeta message={{ content: speech.text, createdAt: speech.createdAt || message.createdAt }} />
             </div>
           ))}
         </div>
@@ -3403,6 +3422,11 @@ const MessageRow = memo(function MessageRow({ message, entering = false, activit
         ) : (
           <div className="bubble-body">
             {message.content}
+            {message.deliveryState && (
+              <span className="realtime-delivery-status" data-state={message.deliveryState} role="status">
+                {{ sending: "发送中…", queued: "已排队", received: "已接收", replied: "已回复", failed: "发送失败，可重试" }[message.deliveryState]}
+              </span>
+            )}
             {Array.isArray(message.attachments) && message.attachments.length > 0 && (
               <span className="message-attachments">
                 {message.attachments.map((path) => (
@@ -4037,7 +4061,7 @@ function useSlidingTabIndicator(activeKey) {
 
 // Inspector mode for the session's per-turn file changes. Lists turns
 // newest-first; selecting a file fetches its persisted unified patch.
-function FileChangesPanel({ api, sessionId = "", fileChanges = [], diffFocus = null }) {
+function FileChangesPanel({ api, sessionId = "", scopeId, fileChanges = [], diffFocus = null }) {
   const turns = useMemo(() => [...fileChanges].reverse(), [fileChanges]);
   // Rows expand in place: `expandedIds` holds unfolded diff ids, the patch
   // cache keeps fetched results so collapsing and re-expanding never refetches.
@@ -4052,7 +4076,7 @@ function FileChangesPanel({ api, sessionId = "", fileChanges = [], diffFocus = n
       return;
     }
     setPatches((current) => ({ ...current, [diffId]: { state: "loading" } }));
-    api.getTurnPatch(sessionId, diffId)
+    api.getTurnPatch(sessionId, diffId, { scopeId })
       .then((record) => {
         setPatches((current) => ({ ...current, [diffId]: record?.patch_available
           ? { state: "ready", record }
@@ -4061,7 +4085,7 @@ function FileChangesPanel({ api, sessionId = "", fileChanges = [], diffFocus = n
       .catch((err) => {
         setPatches((current) => ({ ...current, [diffId]: { state: "error", reason: String(err?.message || err || "读取补丁失败") } }));
       });
-  }, [api, sessionId]);
+  }, [api, sessionId, scopeId]);
 
   const toggleDiff = useCallback((diffId) => {
     if (!diffId) {
@@ -4268,7 +4292,7 @@ export function TracePanel({ api, collapsed, contextSnapshots, events, activityE
       </nav>
 
       {panelMode === "Diffs" ? (
-        <FileChangesPanel api={api} sessionId={activeSession?.session_id || ""} fileChanges={fileChanges} diffFocus={diffFocus} />
+        <FileChangesPanel api={api} sessionId={activeSession?.session_id || ""} scopeId={activeSession?.scope_id} fileChanges={fileChanges} diffFocus={diffFocus} />
       ) : panelMode === "Files" ? (
         <FileExplorer api={api} scopeId={projectScopeId} workspaceRoot={projectScopeId ? settings.workspace_root : ""} />
       ) : panelMode === "PowerShell" ? (
@@ -4657,11 +4681,14 @@ export function messagesForRecovery(detail, assistantId) {
   }
   const user = history.slice(start).find((message) => message.role === "user");
   const attachments = user ? historyAttachments(user) : undefined;
+  const exchange = user ? exchangeHistoryRows(user, `${assistantId}-user`) : null;
   return [
     ...historyToMessages(history.slice(0, start)),
-    ...(user ? [{ id: `${assistantId}-user`, role: messageDisplayRole(user), content: displayMessageContent(user),
+    ...(exchange ?? (user ? [{ id: `${assistantId}-user`, role: messageDisplayRole(user), content: displayMessageContent(user),
       ...(user.created_at ? { createdAt: user.created_at } : {}),
-      ...(attachments ? { attachments } : {}) }] : []),
+      ...(user.data?.input_id ? { inputId: String(user.data.input_id) } : {}),
+      ...(user.kind ? { kind: String(user.kind) } : {}),
+      ...(attachments ? { attachments } : {}) }] : [])),
     { id: assistantId, role: "assistant", content: "", sections: [], ...runTimingFields(user?.run_timing), status: "running" },
   ];
 }
@@ -4701,12 +4728,17 @@ export function historyToMessages(history) {
   }
   while (index < history.length) {
     const message = history[index] || {};
+    const rowId = `history-${historyRowKey(message, index)}`;
+    const exchange = exchangeHistoryRows(message, rowId);
     const content = displayMessageContent(message);
     // An attachment-only turn persists with empty text; the chips alone must
     // keep the user message visible across reloads.
     const attachments = historyAttachments(message);
-    if (content || attachments) {
-      rendered.push({ id: `history-${historyRowKey(message, index)}`, role: messageDisplayRole(message), content,
+    if (exchange !== null) {
+      rendered.push(...exchange);
+    } else if (content || attachments) {
+      rendered.push({ id: rowId, role: messageDisplayRole(message), content,
+        ...(message.data?.input_id ? { inputId: String(message.data.input_id) } : {}),
         ...(message.created_at ? { createdAt: message.created_at } : {}),
         ...(message.checkpoint_sequence ? { checkpointSequence: message.checkpoint_sequence } : {}),
         ...(message.kind === "pygent.v1.user.steering" ? { steeringInputId: message.data?.input_id } : {}),
@@ -4729,7 +4761,7 @@ export function historyToMessages(history) {
       message.run_timing,
     ));
   }
-  return rendered.filter(Boolean);
+  return [...new Map(rendered.map((row) => [row.id, row])).values()];
 }
 
 // A fetched history page is authoritative for its sequence range: a page
@@ -4842,7 +4874,7 @@ function renderTurnSegment(segment, idPrefix, timing = segment.find((message) =>
       role: "assistant",
       ...(speaks.length ? { speaks } : {}),
       content: finalContent,
-      status: "success",
+      status: timing?.status === "error" ? "error" : timing?.status === "skipped" ? "skipped" : "success",
       ...runTimingFields(timing),
       sections: finalizeToolSections(sections),
       ...(media.length ? { media } : {}),
@@ -4966,12 +4998,9 @@ export function markPendingSteeringQueued(pending, sessionId, inputId) {
   };
 }
 
-export function pendingSteeringLabel(item, realtimeInteractionEnabled) {
+export function pendingSteeringLabel(item) {
   if (item.stale) {
     return "未生效 · 本轮已结束";
-  }
-  if (realtimeInteractionEnabled) {
-    return "已送达 · 不打断当前工作";
   }
   return item.queued ? "已排队 · 当前回合结束后开始" : "待生效 · 即将打断当前步骤";
 }
@@ -5118,16 +5147,6 @@ export function projectLiveAssistantEvent(message, event, now = Date.now()) {
       // Pure backfill: keep streaming content where it is instead of moving it
       // into a section for a row that already exists.
       return nextSections === sections ? message : { ...message, sections: nextSections };
-    }
-    // Speak calls carry their delivery payloads on the row: the front view
-    // renders each delivered one as a bubble instead of the workbench card.
-    const incomingSpeaks = newCalls
-      .filter((raw) => isSpeakToolCall(raw))
-      .map((raw) => speakArguments(raw))
-      .filter(Boolean);
-    if (incomingSpeaks.length > 0) {
-      const speaks = [...(Array.isArray(message.speaks) ? message.speaks : []), ...incomingSpeaks];
-      return { ...message, content: "", sections: appendToolCallsSection(nextSections, newCalls), speaks };
     }
     if (String(message.content || "").trim()) {
       nextSections = appendTextSection(nextSections, "Assistant content", message.content);

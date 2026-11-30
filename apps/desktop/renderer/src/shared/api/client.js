@@ -68,6 +68,8 @@ export function createApiClient(options = {}) {
     // Direct <img src> URL for stored-upload previews (thumbnails/icons).
     uploadContentUrl: (scopeId, path) =>
       `${baseUrl}/uploads/content?scope_id=${encodeURIComponent(scopeId || "")}&path=${encodeURIComponent(path)}`,
+    speechAttachmentUrl: (path) =>
+      `${baseUrl}/uploads/speech-attachment?path=${encodeURIComponent(path)}`,
     deleteUpload: (scopeId, path, options = {}) =>
       jsonRequest(`/uploads?scope_id=${encodeURIComponent(scopeId || "")}&path=${encodeURIComponent(path)}`, {
         ...options,
@@ -184,34 +186,37 @@ export function createApiClient(options = {}) {
         method: "POST",
         body: { at_sequence: atSequence || undefined },
       }),
-    getTraceEvents: (sessionId, caseRunId, { eventLimit, contextSnapshotLimit, ...options } = {}) =>
+    getTraceEvents: (sessionId, caseRunId, { scopeId, eventLimit, contextSnapshotLimit, ...options } = {}) =>
       jsonRequest(
         `/traces/${encodeURIComponent(sessionId)}/${encodeURIComponent(caseRunId)}${queryString({
           event_limit: eventLimit,
           context_snapshot_limit: contextSnapshotLimit,
+          scope_id: scopeId,
         })}`,
         options,
       ),
     // `after` is the cursor of a previous page: the response then carries only
     // the rows appended since, so a running turn can be followed cheaply.
-    getSessionActivity: (sessionId, { eventLimit, after, ...options } = {}) =>
+    getSessionActivity: (sessionId, { scopeId, eventLimit, after, ...options } = {}) =>
       jsonRequest(
         `/traces/${encodeURIComponent(sessionId)}/activity${queryString({
           event_limit: eventLimit,
           after,
+          scope_id: scopeId,
         })}`,
         options,
       ),
-    getFileChanges: (sessionId, { turnLimit, ...options } = {}) =>
+    getFileChanges: (sessionId, { scopeId, turnLimit, ...options } = {}) =>
       jsonRequest(
         `/traces/${encodeURIComponent(sessionId)}/file-changes${queryString({
           turn_limit: turnLimit,
+          scope_id: scopeId,
         })}`,
         options,
       ),
-    getTurnPatch: (sessionId, diffId, options = {}) =>
+    getTurnPatch: (sessionId, diffId, { scopeId, ...options } = {}) =>
       jsonRequest(
-        `/traces/${encodeURIComponent(sessionId)}/patches/${encodeURIComponent(diffId)}`,
+        `/traces/${encodeURIComponent(sessionId)}/patches/${encodeURIComponent(diffId)}${scopeQuery(scopeId)}`,
         options,
       ),
     getToolResult: (toolCallId, options = {}) =>

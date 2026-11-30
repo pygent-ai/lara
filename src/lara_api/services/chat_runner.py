@@ -108,7 +108,8 @@ def fork_reply_payload(delivery: UserDelivery) -> dict[str, object]:
     """JSON view of an interrupt delivery's fork reply."""
 
     outcome = delivery.outcome
-    assert outcome is not None  # interrupt deliveries always carry one
+    if outcome is None:
+        return {"via": "none", "text": None, "attachments": [], "say_nothing": True}
     if outcome.speak_args is not None:
         return {
             "via": "speak",
@@ -160,7 +161,7 @@ class ForkReplyRun:
         yield event(
             "pygent.v1.chat.started", 0, {"session_id": self.session_id, "fork_reply": True}
         )
-        if not self.reply.get("say_nothing"):
+        if not self.reply.get("say_nothing") and (self.reply.get("text") or self.reply.get("attachments")):
             attachments = self.reply.get("attachments")
             yield event(
                 "pygent.v1.realtime.speak",

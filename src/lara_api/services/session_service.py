@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from html import unescape
 from pathlib import Path
@@ -14,6 +16,7 @@ from lara.core.process import owner_is_foreign_and_alive
 from lara.runtime.reminders import ReminderService
 from lara.schema import case_run_resumable, AgentSession, CaseRunRef, CaseRunStatus, RunConfig
 from lara.sessions import LARA_SAYS_SESSION_MODE, SessionManager
+from pygent.agent.pygent_v1.runtime.delivery_store import session_delivery_path
 from pygent.agent.pygent_v1.runtime.realtime.fork_agent import FORK_MAX_MODEL_ATTEMPTS
 from pygent.agent.pygent_v1.tracing.events import EventStore
 from lara_api.container import ApiContext
@@ -142,6 +145,8 @@ class SessionService:
             limit=history_limit,
             before_sequence=history_before_sequence,
         )
+        if session.metadata.get("mode") == LARA_SAYS_SESSION_MODE:
+            attach_realtime_receipts(self.manager.sessions_root, session_id, history)
         first_sequence = int(history[0]["checkpoint_sequence"]) if history else 0
         return SessionDetailResponse(
             session=_record_from_metadata(
@@ -225,6 +230,53 @@ class SessionService:
 
     def save_title_from_user_input(self, session_id: str, user_input: str) -> None:
         self.manager.save_title_from_user_input(session_id, user_input)
+
+
+def attach_realtime_receipts(
+    sessions_root: Path, session_id: str, history: list[dict[str, Any]]
+) -> None:
+    """Attach public reply data to the checkpoints that carry fork exchanges."""
+    exchanges = {}
+    for message in history:
+        data = message.get("data") or {}
+        if message.get("kind") == "pygent.v1.realtime.exchange":
+            ids = [data.get("input_id")]
+        elif message.get("kind") == "pygent.v1.realtime.continuation":
+            ids = data.get("opening_exchange_ids") or []
+        else:
+            continue
+        for exchange_id in ids:
+            if isinstance(exchange_id, str) and exchange_id.startswith("realtime-exchange:"):
+                owner = exchange_id.removeprefix("realtime-exchange:")
+                exchanges[owner] = (exchange_id, message)
+    path = session_delivery_path(sessions_root)
+    if not exchanges or not path.is_file():
+        return
+    placeholders = ", ".join("?" for _ in exchanges)
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        rows = db.execute(
+            f"""SELECT key, payload, receipt FROM deliveries
+                WHERE lane = ? AND json_extract(receipt, '$.reply_owner') IN ({placeholders})
+                ORDER BY sequence""",
+            (f"user:{session_id}", *exchanges),
+        ).fetchall()
+    for row in rows:
+        receipt = json.loads(row["receipt"])
+        owner = receipt["reply_owner"]
+        exchange_id, message = exchanges[owner]
+        payload = json.loads(row["payload"])
+        entry = {
+            "input_id": row["key"],
+            "text": payload.get("message") or "",
+            "attachments": payload.get("attachments") or [],
+        }
+        if row["key"] == owner:
+            reply = (receipt.get("reply") or {}).get("data") or {}
+            entry["reply"] = (
+                reply.get("speak_args") or {"text": reply.get("text")}
+            )
+        message.setdefault("realtime_receipts", {}).setdefault(exchange_id, []).append(entry)
 
 
 async def session_groups_response(context: ApiContext) -> SessionGroupListResponse:

@@ -12,17 +12,18 @@ export const ACTIVITY_SETTLE_MS = 2500;
 // a cursor, else the initial window. A cursor the backend can no longer
 // satisfy (400) falls back to the initial window; an unknown session (404)
 // yields an empty feed.
-export async function fetchActivityPage(api, sessionId, feed, { eventLimit = TRACE_EVENT_LIMIT, signal } = {}) {
+export async function fetchActivityPage(api, sessionId, feed, { scopeId, eventLimit = TRACE_EVENT_LIMIT, signal } = {}) {
   const after = feed.cursor || undefined;
+  const options = { ...(scopeId ? { scopeId } : {}), eventLimit, signal };
   try {
-    const response = await api.getSessionActivity(sessionId, { eventLimit, after, signal });
+    const response = await api.getSessionActivity(sessionId, { ...options, after });
     return applyActivityPage(feed, response, { incremental: Boolean(after) });
   } catch (err) {
     if (err?.status === 404) {
       return EMPTY_ACTIVITY_FEED;
     }
     if (err?.status === 400 && after) {
-      const response = await api.getSessionActivity(sessionId, { eventLimit, signal });
+      const response = await api.getSessionActivity(sessionId, options);
       return applyActivityPage(feed, response, { incremental: false });
     }
     throw err;
@@ -33,7 +34,7 @@ export async function fetchActivityPage(api, sessionId, feed, { eventLimit = TRA
 // session switch, incremental pages while the session runs, and one settling
 // fetch after it stops. Failed polls keep the last state; the next tick
 // retries.
-export function useActivityFeed({ api, sessionId, running, pollMs = ACTIVITY_POLL_MS, eventLimit = TRACE_EVENT_LIMIT }) {
+export function useActivityFeed({ api, sessionId, scopeId, running, pollMs = ACTIVITY_POLL_MS, eventLimit = TRACE_EVENT_LIMIT }) {
   const [feed, setFeed] = useState(EMPTY_ACTIVITY_FEED);
   const feedRef = useRef(EMPTY_ACTIVITY_FEED);
   const sessionRef = useRef("");
@@ -47,7 +48,7 @@ export function useActivityFeed({ api, sessionId, running, pollMs = ACTIVITY_POL
     inflightRef.current = targetSessionId;
     try {
       const current = sessionRef.current === targetSessionId ? feedRef.current : EMPTY_ACTIVITY_FEED;
-      const next = await fetchActivityPage(api, targetSessionId, current, { eventLimit });
+      const next = await fetchActivityPage(api, targetSessionId, current, { scopeId, eventLimit });
       if (sessionRef.current !== targetSessionId) return;
       if (next !== feedRef.current) {
         feedRef.current = next;
@@ -58,7 +59,7 @@ export function useActivityFeed({ api, sessionId, running, pollMs = ACTIVITY_POL
     } finally {
       if (inflightRef.current === targetSessionId) inflightRef.current = "";
     }
-  }, [api, eventLimit]);
+  }, [api, eventLimit, scopeId]);
 
   useEffect(() => {
     sessionRef.current = sessionId;

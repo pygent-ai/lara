@@ -3048,90 +3048,121 @@ input:focus {
 .file-changes-patch .patch-meta { display:block; color:var(--text-subtle); }
 .file-changes-patch .patch-context { display:block; color:var(--text-secondary); }
 
-/* Realtime front/back dual view (design §8) */
+/* Lara Says */
+.says-session.trace-collapsed .trace { display: none; }
+
+.realtime-chat .chat-header {
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
 .realtime-view-toggle {
   display: flex;
-  gap: 4px;
+  gap: 2px;
   margin-left: auto;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
 }
-.realtime-view-toggle button {
-  border: 1px solid var(--border, #d8d8d8);
+
+.realtime-view-toggle button,
+.realtime-details-toggle {
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 5px 10px;
   background: transparent;
-  color: var(--muted, #666);
-  border-radius: 999px;
-  padding: 3px 14px;
+  color: var(--text);
   font-size: 12px;
   cursor: pointer;
 }
-.realtime-view-toggle button.active {
-  background: var(--accent, #2563eb);
-  border-color: var(--accent, #2563eb);
-  color: #fff;
+
+.realtime-details-toggle { border-color: var(--line); }
+.realtime-view-toggle button.active { background: var(--accent); color: white; }
+.realtime-view-toggle button:focus-visible,
+.realtime-details-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.realtime-chat .transcript > .message { margin-bottom: 20px; }
+.realtime-composer { padding-top: 8px; }
+.realtime-composer .composer-box {
+  min-height: 0;
+  padding: 12px 14px 4px;
 }
-.realtime-working-bubble {
+.realtime-history-loading {
+  margin: 0 auto 16px;
+  text-align: center;
+  color: var(--text-secondary);
+}
+.realtime-composer .composer-box textarea {
+  field-sizing: content;
+  min-height: 2.2em;
+  max-height: 9em;
+}
+.realtime-composer .jump-latest {
+  position: static;
+  transform: none;
+  margin: 0 auto 6px;
+}
+
+.realtime-working-bubble,
+.realtime-terminal .bubble {
   display: flex;
   align-items: center;
-  gap: 10px;
-  color: var(--muted, #666);
+  gap: 8px;
+  color: var(--text-secondary);
   font-size: 13px;
 }
-.working-dots {
-  display: inline-flex;
-  gap: 4px;
-}
+.working-dots { display: inline-flex; gap: 3px; }
 .working-dots span {
-  width: 6px;
-  height: 6px;
+  width: 4px;
+  height: 4px;
   border-radius: 50%;
-  background: var(--accent, #2563eb);
+  background: currentColor;
   animation: realtime-working-bounce 1.2s infinite ease-in-out;
 }
-.working-dots span:nth-child(2) { animation-delay: 0.15s; }
-.working-dots span:nth-child(3) { animation-delay: 0.3s; }
+.working-dots span:nth-child(2) { animation-delay: .15s; }
+.working-dots span:nth-child(3) { animation-delay: .3s; }
 @keyframes realtime-working-bounce {
-  0%, 60%, 100% { transform: translateY(0); opacity: 0.5; }
-  30% { transform: translateY(-4px); opacity: 1; }
+  0%, 60%, 100% { transform: translateY(0); opacity: .5; }
+  30% { transform: translateY(-3px); opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .working-dots span { animation: none; }
 }
 .realtime-speak-bubbles {
   flex: 1 1 auto;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 10px;
+  display: grid;
+  gap: 12px;
 }
-.realtime-speak-bubble {
-  background: var(--accent-soft, #eef2ff);
-  border: 1px solid var(--accent, #2563eb);
-}
-.realtime-speak-bubble.muted {
-  background: transparent;
-  border-style: dashed;
-  color: var(--muted, #666);
-}
-.realtime-speak-text {
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-/* Speak text renders through the shared markdown view: reset the bubble's
-   pre-wrap so markdown blocks lay out like the chat transcript bubbles. */
-.realtime-speak-text .markdown-content {
-  white-space: normal;
-}
+.realtime-speak-bubble { overflow-wrap: anywhere; }
+.realtime-speak-bubble .message-meta { margin-top: 4px; }
 .realtime-speak-attachments {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: 6px;
+  margin-top: 8px;
 }
 .realtime-speak-attachment {
-  border: 1px solid var(--border, #d8d8d8);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  border: 1px solid var(--line);
   border-radius: 6px;
-  padding: 2px 8px;
+  padding: 4px 8px;
   font-size: 12px;
-  color: var(--muted, #666);
+  color: var(--text);
 }
+.realtime-reply-label,
+.realtime-delivery-status {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.realtime-reply-label { margin: 0 0 5px; }
+.realtime-delivery-status[data-state="failed"] { color: var(--error); }
+
 .brand-spark-wrap {
   position: relative;
   display: inline-flex;

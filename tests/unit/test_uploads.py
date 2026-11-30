@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 
@@ -179,3 +181,23 @@ async def test_upload_delete_endpoint_only_touches_uploads_directory(tmp_path):
         assert outside.status_code == 400
         assert traversal.status_code == 400
     assert (tmp_path / "notes.txt").read_text(encoding="utf-8") == "keep me"
+
+
+@pytest.mark.asyncio
+async def test_speech_attachment_download_stays_in_lara_says_workspace(tmp_path, monkeypatch):
+    from lara_api.project_state import LARA_SAYS_SCOPE_ID
+    from lara_api.services.session_service import workspace_root_for_scope
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    app = create_app(workspace_root=str(tmp_path))
+    root = Path(workspace_root_for_scope(app.state.api_context, LARA_SAYS_SCOPE_ID))
+    (root / "report.md").write_text("report", encoding="utf8")
+    (root.parent / "private.txt").write_text("outside the workspace", encoding="utf8")
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        endpoint = "/uploads/speech-attachment"
+        response = await client.get(endpoint, params={"path": "report.md"})
+        assert response.content == b"report"
+        assert response.headers["content-disposition"] == 'attachment; filename="report.md"'
+        assert (await client.get(endpoint, params={"path": "../private.txt"})).status_code == 400
+        assert (await client.get(endpoint, params={"path": "missing.md"})).status_code == 404

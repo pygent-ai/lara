@@ -1129,3 +1129,35 @@ def _create_titled_chat(workspace_root: Path, title: str) -> str:
     metadata["title"] = title
     write_json(metadata_path, metadata)
     return ref.session_id
+
+
+def test_history_receipts_restore_merged_fork_inputs_and_reply_attachments(tmp_path):
+    from pygent.agent.pygent_v1.runtime.delivery_store import DeliveryStore, session_delivery_path
+    from lara_api.services.session_service import attach_realtime_receipts
+
+    sessions_root = tmp_path / "sessions"
+    store = DeliveryStore(session_delivery_path(sessions_root))
+    lane = "user:says"
+    with store.transaction() as db:
+        store.put(db, lane, "a", {"message": "First"})
+        store.put(db, lane, "b", {"message": "Second", "attachments": ["input.md"]})
+        store.set_receipt(db, lane, "a", {"mode": "interrupt", "reply_owner": "b"})
+        store.set_receipt(db, lane, "b", {
+            "mode": "interrupt",
+            "reply_owner": "b",
+            "reply": {"data": {"speak_args": {"text": "Answer", "attachments": ["report.md"]}}},
+        })
+
+    exchange_id = "realtime-exchange:b"
+    history = [{
+        "kind": "pygent.v1.realtime.continuation",
+        "data": {"opening_exchange_ids": [exchange_id]},
+    }]
+    attach_realtime_receipts(sessions_root, "says", history)
+    assert history[0]["realtime_receipts"][exchange_id] == [
+        {"input_id": "a", "text": "First", "attachments": []},
+        {
+            "input_id": "b", "text": "Second", "attachments": ["input.md"],
+            "reply": {"text": "Answer", "attachments": ["report.md"]},
+        },
+    ]

@@ -451,17 +451,19 @@ test("reconnecting sessions allow drafting but cannot steer until connected", ()
   assert.match(html, /正在连接执行，连接后可发送/);
 });
 
-test("the realtime session tells the user a running turn answers without interruption", () => {
+test("the realtime session invites a follow-up while a task runs", () => {
   const html = renderToStaticMarkup(React.createElement(appModule.ChatPane, {
     activeSession: { session_id: "says", scope_id: "pygent.v1-says", mode: "pygent.v1-says" },
-    messages: [{ id: "user-1", role: "user", content: "hello" }],
-    pendingSteerings: [{ inputId: "input-1", text: "进度如何" }],
+    messages: [{ id: "user-1", role: "user", content: "hello", deliveryState: "sending" }],
     settings: {}, status: "Running", running: true, steeringReady: true, approvals: [],
     realtimeInteractionEnabled: true,
     onCancelTurn: async () => {},
   }));
-  assert.match(html, /不打断工作/);
-  assert.match(html, /已送达 · 不打断当前工作/);
+  assert.match(html, /可在任务运行时追问/);
+  assert.match(html, /aria-pressed="true">对话/);
+  assert.doesNotMatch(html, /立即得到回复/);
+  assert.match(html, /发送中…/);
+  assert.doesNotMatch(html, /已送达/);
 });
 
 test("the merged composer action button switches between stop and send", () => {

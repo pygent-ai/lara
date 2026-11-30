@@ -104,6 +104,7 @@ export async function refreshActiveSession({
   // on its own cadence (features/inspector/useActivityFeed.js).
   const trace = runId
     ? await api.getTraceEvents(sessionId, runId, {
+        ...(scopeId ? { scopeId } : {}),
         eventLimit: TRACE_EVENT_LIMIT,
         // 0 makes the API skip the snapshot read entirely: every journal
         // snapshot row carries a full request payload.

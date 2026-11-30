@@ -637,3 +637,26 @@ async def test_file_change_routes_serve_turn_summaries_and_patches(tmp_path) -> 
 
         # The collection routes must win over the case-run route.
         assert (await client.get(f"/traces/{ref.session_id}/activity")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_lara_says_trace_endpoints_use_the_dedicated_session_scope(tmp_path, monkeypatch):
+    from lara.sessions import LARA_SAYS_SESSION_MODE
+    from lara_api.project_state import LARA_SAYS_SCOPE_ID
+    from lara_api.services.session_service import session_service_for_scope
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    app = create_app(workspace_root=str(tmp_path / "project"))
+    manager = session_service_for_scope(app.state.api_context, LARA_SAYS_SCOPE_ID).manager
+    session = manager.create("chat", mode=LARA_SAYS_SESSION_MODE)
+    run = manager.start_case_run(session.session_id, "chat", run_config=manager.config)
+    EventStore(run).append("tool.call", actor="assistant", payload={"tool_name": "speak"})
+    base = f"/traces/{session.session_id}"
+    params = {"scope_id": LARA_SAYS_SCOPE_ID}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        tools = await client.get(f"{base}/activity", params=params)
+        trace = await client.get(f"{base}/{run.case_run_id}", params=params)
+        changes = await client.get(f"{base}/file-changes", params=params)
+    assert tools.status_code == trace.status_code == changes.status_code == 200
+    assert tools.json()["tool_calls_total"] == 1
+    assert trace.json()["events_total"] == 1

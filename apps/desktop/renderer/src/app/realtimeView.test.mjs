@@ -4,6 +4,9 @@ import { test } from "node:test";
 import {
   displayRowsForView,
   extractSpeaksFromTurn,
+  exchangeHistoryRows,
+  mergeRealtimeTimeline,
+  speechFromDelivery,
   isInternalMessage,
   isLaraSaysSession,
   LARA_SAYS_SESSION_MODE,
@@ -51,46 +54,62 @@ test("finalizer reminders are internal in both views", () => {
   assert.equal(displayRowsForView([row], "back").length, 0);
 });
 
-test("extractSpeaksFromTurn collects every speak call in order", () => {
+test("history renders only confirmed speak deliveries, in call order", () => {
   const turn = [
-    { role: "user", content: "first" },
-    {
-      role: "assistant",
-      tool_calls: [{ name: "speak", arguments: { text: "第一次" } }],
-    },
-    { role: "tool", content: "delivered" },
-    {
-      role: "assistant",
-      content: "",
-      tool_calls: [{ name: "speak", arguments: { text: "最终的说法" } }],
-    },
+    { role: "assistant", tool_calls: [
+      { call_id: "a", name: "speak", arguments: { text: "first" } },
+      { call_id: "b", name: "speak", arguments: { text: "failed" } },
+      { call_id: "c", name: "speak", arguments: JSON.stringify({ text: "final" }) },
+      { call_id: "d", name: "speak", arguments: { say_nothing: true } },
+      { call_id: "e", name: "speak", arguments: { text: "unconfirmed" } },
+    ] },
+    { role: "tool", results: [
+      { call_id: "a", status: "succeeded", output: "delivered" },
+      { call_id: "b", status: "failed", output: "something went wrong" },
+      { call_id: "c", status: "succeeded", output: "delivered" },
+      { call_id: "d", status: "succeeded", output: "silent" },
+    ] },
   ];
-  const speaks = extractSpeaksFromTurn(turn);
-  assert.deepEqual(
-    speaks.map((speak) => speak.text),
-    ["第一次", "最终的说法"],
-  );
-  assert.equal(speaks[1].sayNothing, false);
+  assert.deepEqual(extractSpeaksFromTurn(turn).map((speech) => speech.text), ["first", "final"]);
 });
 
-test("extractSpeaksFromTurn keeps delivered speaks ahead of a trailing say_nothing", () => {
-  // The finalizer's bottom-line decision must not erase the replies the turn
-  // already delivered.
-  const turn = [
-    { role: "assistant", tool_calls: [{ name: "speak", arguments: { text: "先说结论" } }] },
-    { role: "assistant", tool_calls: [{ name: "speak", arguments: { say_nothing: true, text: " x " } }] },
-  ];
-  const speaks = extractSpeaksFromTurn(turn);
-  assert.equal(speaks.length, 2);
-  assert.equal(speaks[0].text, "先说结论");
-  assert.equal(speaks[1].sayNothing, true);
+test("a legacy continuation restores its exchange without exposing the system reminder", () => {
+  const rows = exchangeHistoryRows({
+    kind: "pygent.v1.realtime.continuation",
+    data: { opening_exchange_ids: ["realtime-exchange:follow-up"] },
+    content: "<system-reminder>Internal</system-reminder>\n<user-asked>\nQuestion\n</user-asked>\n<your-response-in-another-session>\nAnswer\n</your-response-in-another-session>",
+  }, "history");
+  assert.deepEqual(rows.map((row) => [row.id, row.role]), [
+    ["interrupt-follow-up", "user"], ["reply-follow-up", "assistant"],
+  ]);
+  assert.equal(rows[0].content, "Question");
+  assert.equal(rows[1].speaks[0].text, "Answer");
+  assert.deepEqual(displayRowsForView(rows, "back"), []);
 });
 
-test("extractSpeaksFromTurn handles string arguments", () => {
-  const stringArgsTurn = [
-    { role: "assistant", tool_calls: [{ name: "speak", arguments: JSON.stringify({ text: "json" }) }] },
-  ];
-  assert.equal(extractSpeaksFromTurn(stringArgsTurn)[0].text, "json");
+test("durable replies reconcile with existing input and keep response attachments", () => {
+  const id = "realtime-exchange:b";
+  const history = exchangeHistoryRows({
+    kind: "pygent.v1.realtime.exchange",
+    data: { input_id: id },
+    created_at: "2026-11-30T10:03:00+08:00",
+    content: "<user-asked>\n1. First\n2. Second\n</user-asked>",
+    realtime_receipts: { [id]: [
+      { input_id: "a", text: "First" },
+      { input_id: "b", text: "Second", reply: { attachments: ["out/report.pdf"] } },
+    ] },
+  }, "history");
+  const inputs = [{ inputId: "b", text: "Second", state: "sending", createdAt: "2026-11-30T10:02:00+08:00" }];
+  const rows = mergeRealtimeTimeline(history, inputs);
+  assert.equal(rows.length, 3);
+  assert.equal(rows.find((row) => row.id === "interrupt-b").deliveryState, undefined);
+  assert.deepEqual(rows.find((row) => row.id === "reply-b").speaks[0].attachments, ["out/report.pdf"]);
+  assert.equal(speechFromDelivery({ say_nothing: true }), null);
+});
+
+test("queued input is replaced by its durable turn", () => {
+  const rows = [{ id: "history", inputId: "queued", role: "user", content: "hello" }];
+  assert.deepEqual(mergeRealtimeTimeline(rows, [{ inputId: "queued", state: "queued" }]), rows);
 });
 
 test("extractSpeaksFromTurn returns an empty list without a speak call", () => {
