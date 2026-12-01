@@ -7,7 +7,7 @@ requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.115.0",
     "lark-oapi>=1.7.5",
-    "pygent-ai[video]==0.6.10",
+    "pygent-ai[video]==0.6.11",
     "python-dateutil>=2.9.0",
     "tzdata>=2025.2",
     "tzlocal>=5.2",
@@ -38,8 +38,11 @@ credentials = [
 # round-trip). 0.6.3-0.6.6 carry attachments through the fork interrupt, pass
 # the resolved files to SpeakChannel.deliver, add ConnectionConfig headers,
 # report collapsed ignored directories in glob/grep, and harden the scheduler
-# daemon. The lockfile still consumes the local tree; drop this override once
-# the releases are published to PyPI.
+# daemon. 0.6.11 bounds fork reasoning with a per-attempt wire budget (new
+# RealtimeInteractionConfig.fork_reasoning_budget_seconds) and settles
+# orphaned durable executions; both are additive, so no lara code adaptation
+# was needed. The lockfile still consumes the local tree; drop this override
+# once the releases are published to PyPI.
 pygent-ai = { path = "../pygent", editable = true }
 
 [project.scripts]
